@@ -1,0 +1,43 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build without signing
+        run: |
+          xcodebuild -version
+          xcodebuild \
+            -project Endaxis.xcodeproj \
+            -scheme Endaxis \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/.build/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          APP="$PWD/.build/DerivedData/Build/Products/Release-iphoneos/Endaxis.app"
+          test -d "$APP"
+          mkdir -p "$PWD/ipa/Payload"
+          cp -R "$APP" "$PWD/ipa/Payload/Endaxis.app"
+          cd "$PWD/ipa"
+          zip -qry Endaxis-iOS27-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Endaxis-iOS27-unsigned
+          path: ipa/Endaxis-iOS27-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
