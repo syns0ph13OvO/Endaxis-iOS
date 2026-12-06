@@ -1,4 +1,5 @@
 import AVKit
+import AVFoundation
 import SwiftUI
 
 final class SampleBufferView: UIView {
@@ -14,7 +15,10 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
     private var state = DisplayState.idle
     private var timer: Timer?
     private var paused = false
+    private var wantsPiP = false
+    private var possibleObservation: NSKeyValueObservation?
 
+    var onError: ((String) -> Void)?
     var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
 
     override init() {
@@ -25,7 +29,8 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
 
     func start() {
         prepare()
-        guard let controller else { return }
+        guard let controller else { onError?("无法创建系统画中画"); return }
+        wantsPiP = true
         paused = false
         setTimebaseRate(1)
         render()
@@ -36,14 +41,17 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
         }
-        controller.startPictureInPicture()
+        startWhenPossible(controller)
     }
 
     func stop() {
+        wantsPiP = false
+        possibleObservation = nil
         timer?.invalidate()
         timer = nil
         controller?.stopPictureInPicture()
         sourceView.displayLayer.flush()
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
     func update(_ state: DisplayState) {
@@ -53,6 +61,14 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
 
     private func prepare() {
         guard controller == nil, AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            onError?("画中画音频会话配置失败：\(error.localizedDescription)")
+            return
+        }
         var timebase: CMTimebase?
         CMTimebaseCreateWithSourceClock(
             allocator: kCFAllocatorDefault,
@@ -67,7 +83,23 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
         controller = AVPictureInPictureController(contentSource: source)
         controller?.delegate = self
         controller?.requiresLinearPlayback = true
-        controller?.canStartPictureInPictureAutomaticallyFromInline = false
+        controller?.canStartPictureInPictureAutomaticallyFromInline = true
+    }
+
+    private func startWhenPossible(_ controller: AVPictureInPictureController) {
+        possibleObservation = nil
+        guard wantsPiP, !controller.isPictureInPictureActive else { return }
+        if controller.isPictureInPicturePossible {
+            controller.startPictureInPicture()
+            return
+        }
+        possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self, self.wantsPiP, observed.isPictureInPicturePossible else { return }
+                self.possibleObservation = nil
+                observed.startPictureInPicture()
+            }
+        }
     }
 
     private func render() {
@@ -100,6 +132,16 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
 
     func pictureInPictureController(_ controller: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion: @escaping () -> Void) {
         completion()
+    }
+
+    func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        wantsPiP = false
+        onError?("画中画启动失败：\(error.localizedDescription)")
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        wantsPiP = false
+        possibleObservation = nil
     }
 
     func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(_ controller: AVPictureInPictureController) -> Bool { true }
