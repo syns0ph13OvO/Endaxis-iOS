@@ -13,12 +13,14 @@ final class CaptureEngine: NSObject, SCContentSharingPickerObserver, SCStreamOut
     private var axis: AxisEngine?
     private var detector = FrameDetector()
     private var lastState: DisplayState?
+    private var lastFrameTime: CMTime = .invalid
 
     func startAxis(names: [String], steps: [AxisStep]) {
         captureQueue.sync {
             axis = AxisEngine(names: names, steps: steps)
             detector.reset()
             lastState = nil
+            lastFrameTime = .invalid
             publish(axis?.update(power: nil))
         }
         onStatus?(stream == nil ? "等待系统录屏" : "实时识别中")
@@ -69,10 +71,7 @@ final class CaptureEngine: NSObject, SCContentSharingPickerObserver, SCStreamOut
             self.stream = nil
         }
         let configuration = SCStreamConfiguration()
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.capturesAudio = false
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 15)
-        configuration.queueDepth = 3
 
         do {
             let newStream = SCStream(filter: filter, configuration: configuration, delegate: self)
@@ -88,6 +87,12 @@ final class CaptureEngine: NSObject, SCContentSharingPickerObserver, SCStreamOut
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, axis != nil,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let frameTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        if lastFrameTime.isValid, frameTime.isValid,
+           CMTimeCompare(CMTimeSubtract(frameTime, lastFrameTime), CMTime(value: 1, timescale: 15)) < 0 {
+            return
+        }
+        lastFrameTime = frameTime
         let result = detector.update(pixelBuffer: pixelBuffer)
         publish(axis?.update(events: result.events, power: result.power))
     }
@@ -106,3 +111,4 @@ final class CaptureEngine: NSObject, SCContentSharingPickerObserver, SCStreamOut
         onState?(state)
     }
 }
+
