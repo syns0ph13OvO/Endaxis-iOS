@@ -103,10 +103,15 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
     }
 
     private func render() {
-        guard controller != nil, !paused, sourceView.displayLayer.isReadyForMoreMediaData else { return }
-        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        guard controller != nil, !paused else { return }
+        let layer = sourceView.displayLayer
+        if !layer.isReadyForMoreMediaData { layer.flush() }
+        let now = layer.controlTimebase.map { CMTimebaseGetTime($0) } ?? CMClockGetTime(CMClockGetHostTimeClock())
         if let sample = renderer.render(state, at: now) {
-            sourceView.displayLayer.enqueue(sample)
+            layer.enqueue(sample)
+            if layer.status == .failed {
+                onError?("字幕渲染失败：\(layer.error?.localizedDescription ?? "未知错误")")
+            }
         }
     }
 
@@ -123,7 +128,7 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
     }
 
     func pictureInPictureControllerTimeRangeForPlayback(_ controller: AVPictureInPictureController) -> CMTimeRange {
-        CMTimeRange(start: .zero, duration: .indefinite)
+        CMTimeRange(start: .zero, duration: .positiveInfinity)
     }
 
     func pictureInPictureControllerIsPlaybackPaused(_ controller: AVPictureInPictureController) -> Bool { paused }
