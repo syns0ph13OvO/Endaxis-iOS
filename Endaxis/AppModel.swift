@@ -36,6 +36,7 @@ final class AppModel: ObservableObject {
         }
         names = savedNames
         steps = savedSteps
+        pip.onError = { [weak self] message in self?.errorMessage = message }
     }
 
     var displayNames: [String] {
@@ -122,3 +123,4 @@ private struct SavedAxis: Codable {
     let names: [String]
     let steps: [AxisStep]
 }
+
