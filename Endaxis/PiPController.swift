@@ -54,7 +54,11 @@ final class PiPController: NSObject, AVPictureInPictureControllerDelegate, AVPic
     private func prepare() {
         guard controller == nil, AVPictureInPictureController.isPictureInPictureSupported() else { return }
         var timebase: CMTimebase?
-        CMTimebaseCreateWithSourceClock(kCFAllocatorDefault, CMClockGetHostTimeClock(), &timebase)
+        CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        )
         sourceView.displayLayer.controlTimebase = timebase
         let source = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: sourceView.displayLayer,
@@ -107,3 +111,4 @@ struct PiPPreview: UIViewRepresentable {
     func makeUIView(context: Context) -> SampleBufferView { controller.sourceView }
     func updateUIView(_ uiView: SampleBufferView, context: Context) {}
 }
+
