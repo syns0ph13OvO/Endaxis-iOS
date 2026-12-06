@@ -50,8 +50,11 @@ final class SubtitleRenderer {
         UIGraphicsPopContext()
 
         var format: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pixelBuffer, &format) == noErr,
-              let format else { return nil }
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescriptionOut: &format
+        ) == noErr, let format else { return nil }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 2),
             presentationTimeStamp: time,
@@ -59,7 +62,14 @@ final class SubtitleRenderer {
         )
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreateForImageBuffer(
-            kCFAllocatorDefault, pixelBuffer, true, nil, nil, format, &timing, &sample
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: format,
+            sampleTiming: &timing,
+            sampleBufferOut: &sample
         ) == noErr else { return nil }
         return sample
     }
@@ -77,3 +87,4 @@ final class SubtitleRenderer {
         )
     }
 }
+
