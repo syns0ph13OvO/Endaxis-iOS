@@ -14,6 +14,8 @@ final class CaptureEngine: NSObject, SCContentSharingPickerObserver, SCStreamOut
     private var detector = FrameDetector()
     private var lastState: DisplayState?
     private var lastFrameTime: CMTime = .invalid
+    private var diagnosticFrames = 15
+    private var lastDiagnostic = ""
 
     func startAxis(names: [String], steps: [AxisStep]) {
         captureQueue.sync {
@@ -21,6 +23,8 @@ final class CaptureEngine: NSObject, SCContentSharingPickerObserver, SCStreamOut
             detector.reset()
             lastState = nil
             lastFrameTime = .invalid
+            diagnosticFrames = 15
+            lastDiagnostic = ""
             publish(axis?.update(power: nil))
         }
         onStatus?(stream == nil ? "等待系统录屏" : "实时识别中")
@@ -95,6 +99,12 @@ final class CaptureEngine: NSObject, SCContentSharingPickerObserver, SCStreamOut
         lastFrameTime = frameTime
         let result = detector.update(pixelBuffer: pixelBuffer)
         publish(axis?.update(events: result.events, power: result.power))
+        diagnosticFrames += 1
+        if (result.fault && result.diagnostic != lastDiagnostic) || diagnosticFrames >= 15 {
+            onStatus?(result.diagnostic)
+            lastDiagnostic = result.diagnostic
+            diagnosticFrames = 0
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
