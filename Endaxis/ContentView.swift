@@ -7,6 +7,12 @@ struct ContentView: View {
     @State private var action = ActionKind.skill
     @State private var power = 1
     @State private var showingShare = false
+    private let slotPositions = [
+        "1号位 · 最左头像 / 最下技能键",
+        "2号位 · 左二头像 / 下起第二键",
+        "3号位 · 左三头像 / 下起第三键",
+        "4号位 · 最右头像 / 最上技能键"
+    ]
 
     var body: some View {
         NavigationStack {
@@ -18,7 +24,7 @@ struct ContentView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     Text(model.display.current).font(.headline)
                     Label(model.captureStatus, systemImage: "record.circle")
-                        .foregroundStyle(model.captureStatus == "实时识别中" ? .green : .secondary)
+                        .foregroundStyle(model.captureStatus.hasPrefix("HUD ") ? .green : .secondary)
                     Button(model.isRunning ? "重新开始轴并更新画中画" : "开始轴并显示画中画") {
                         model.startAxis()
                     }
@@ -30,9 +36,9 @@ struct ContentView: View {
                     .disabled(!model.isRunning && model.captureStatus == "未录屏")
                 }
 
-                Section("四人简称") {
+                Section("四人简称（头像从左到右）") {
                     ForEach(0..<4, id: \.self) { index in
-                        TextField("槽位 \(index + 1)", text: Binding(
+                        TextField(slotPositions[index], text: Binding(
                             get: { model.names[index] },
                             set: { model.updateName($0, at: index) }
                         ))
@@ -54,7 +60,7 @@ struct ContentView: View {
 
                 Section("添加步骤") {
                     Picker("角色", selection: $actor) {
-                        ForEach(0..<4, id: \.self) { Text(model.displayNames[$0]).tag($0) }
+                        ForEach(0..<4, id: \.self) { Text("\($0 + 1)号 · \(model.displayNames[$0])").tag($0) }
                     }
                     Picker("动作", selection: $action) {
                         ForEach([ActionKind.skill, .link, .ultimate]) { Text($0.label).tag($0) }
@@ -78,8 +84,8 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("验证边界") {
-                    Text("iOS 27＋真机。当前仅移植已验证的样本 HUD 与槽位 1 识别参数；其他角色槽位和不同布局需要重新标定。只分析本地像素，不保存录像、不采集音频、不联网，不读写游戏数据或生成触控。")
+                Section("识别与验证边界") {
+                    Text("四人技能、终结技和连携技均按固定槽位独立识别；终结与连携已通过样本回放，普通技能候选仍需真机回归。当前标定基于 2360×1640 同比例横屏；其他比例会停止推进并显示诊断。战／终／连数值分别为技能图标亮度、终结弧条边沿和连携填充百分比。只分析本地像素，不保存录像、不采集音频、不联网，不读写游戏数据或生成触控。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -140,3 +146,4 @@ private struct ShareSheet: View {
         }
     }
 }
+
