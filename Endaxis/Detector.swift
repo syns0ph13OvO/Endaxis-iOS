@@ -1,128 +1,281 @@
 import CoreGraphics
 import CoreVideo
+import Foundation
 
-private enum Region {
-    case rect(Double, Double, Double, Double)
-    case circle(Double, Double, Double, Double)
+private let referenceWidth = 2360.0
+private let referenceHeight = 1640.0
+private let skillCenters = [
+    (x: 1770.0, y: 1483.0), (x: 1744.0, y: 1312.0),
+    (x: 1851.0, y: 1169.0), (x: 2013.0, y: 1132.0)
+]
+private let linkColumns = [(1685.0, 1812.0), (1852.0, 1975.0), (2015.0, 2138.0), (2178.0, 2305.0)]
+
+private struct IconFeatures {
+    let mean: Double
+    let q90: Double
+    let ring: Double
 }
 
-private enum ScoreMode { case white, bright, luma }
-
-private enum Calibration {
-    static let skillIcon = Region.circle(858 / 1448, 961 / 1116, 48 / 1448, 48 / 1116)
-    static let linkPopup = Region.circle(796 / 1436, 683 / 1332, 75 / 1436, 75 / 1332)
-    static let linkBar = Region.rect(1060 / 1436, 325 / 1332, 1220 / 1436, 350 / 1332)
-    static let ultimateGlow = Region.rect(860 / 1654, 660 / 1096, 1015 / 1654, 875 / 1096)
-    static let ultimateHUD = Region.circle(1265 / 1654, 819 / 1096, 70 / 1654, 70 / 1096)
-    static let power = [
-        CGPoint(x: 115 / 1448, y: 977 / 1116),
-        CGPoint(x: 285 / 1448, y: 977 / 1116),
-        CGPoint(x: 460 / 1448, y: 977 / 1116)
-    ]
+private struct ArcFeatures {
+    let edge: Double
+    let power: Double
+    let white: Double
 }
 
-private struct Features {
-    let primary: Double
-    let secondary: Double
-}
-
-private struct DetectorMachine {
+/// Shared by ultimate and link gauges. Initial empty gauges never emit an event.
+struct DischargeMachine {
     let kind: ActionKind
     let slot: Int
-    private var state = 0
-    private var count = 0
-    private var quiet = 0
-    private var armed = false
+    let readyThreshold: Double
+    let emptyThreshold: Double
+    let rearmThreshold: Double
 
-    init(kind: ActionKind, slot: Int = 0) {
+    private enum Phase { case unknown, ready, spent }
+    private enum Target { case present, empty }
+    private var phase = Phase.unknown
+    private var target: Target?
+    private var count = 0
+
+    init(kind: ActionKind, slot: Int, ready: Double, empty: Double, rearm: Double) {
         self.kind = kind
         self.slot = slot
+        readyThreshold = ready
+        emptyThreshold = empty
+        rearmThreshold = rearm
     }
 
-    mutating func update(_ f: Features) -> DetectionEvent? {
-        switch kind {
-        case .skill:
-            if state == 0 {
-                count = f.primary > 0.22 ? count + 1 : 0
-                if count >= 2 { state = 1; count = 0 }
-            } else if state == 1 {
-                count = f.primary < 0.06 ? count + 1 : 0
-                if count >= 2 { state = 2; count = 0; return event }
-            } else {
-                count = f.primary > 0.22 ? count + 1 : 0
-                if count >= 6 { state = 0; count = 0 }
-            }
-        case .link:
-            if state == 0 {
-                quiet = f.primary < 45 ? quiet + 1 : 0
-                if quiet >= 8 { armed = true }
-                count = armed && f.primary > 47 && f.secondary > 0.20 ? count + 1 : 0
-                if count >= 2 { state = 1; count = 0 }
-            } else if state == 1 {
-                count = f.secondary < 0.13 ? count + 1 : 0
-                if count >= 2 { state = 2; count = 0; return event }
-            }
-        case .ultimate:
-            if state == 0 {
-                count = f.primary > 0.16 ? count + 1 : 0
-                if count >= 2 { state = 1; count = 0 }
-            } else if state == 1 {
-                count = f.secondary < 0.04 ? count + 1 : 0
-                if count >= 3 { state = 2; count = 0 }
-            } else if state == 2 {
-                count = f.secondary > 0.10 ? count + 1 : 0
-                if count >= 3 { state = 3; count = 0; return event }
-            }
-        case .power:
+    mutating func reset() {
+        phase = .unknown
+        target = nil
+        count = 0
+    }
+
+    mutating func update(value: Double?, hudValid: Bool) -> DetectionEvent? {
+        guard hudValid, let value else {
+            target = nil
+            count = 0
+            return nil
+        }
+
+        let nextTarget: Target?
+        switch phase {
+        case .unknown:
+            if value <= emptyThreshold { nextTarget = .empty }
+            else if value >= readyThreshold { nextTarget = .present }
+            else { nextTarget = nil }
+        case .ready:
+            nextTarget = value <= emptyThreshold ? .empty : nil
+        case .spent:
+            nextTarget = value >= rearmThreshold ? .present : nil
+        }
+
+        guard let nextTarget else {
+            target = nil
+            count = 0
+            return nil
+        }
+        if target == nextTarget { count += 1 }
+        else { target = nextTarget; count = 1 }
+        guard count >= 3 else { return nil }
+
+        target = nil
+        count = 0
+        switch (phase, nextTarget) {
+        case (.unknown, .present), (.spent, .present):
+            phase = .ready
+        case (.unknown, .empty):
+            phase = .spent
+        case (.ready, .empty):
+            phase = .spent
+            return DetectionEvent(kind: kind, slot: slot)
+        default:
             break
         }
         return nil
     }
+}
 
-    private var event: DetectionEvent { DetectionEvent(kind: kind, slot: slot) }
+private struct SkillMachine {
+    let slot: Int
+    private var baselineFrames = 0
+    private var meanSum = 0.0
+    private var q90Sum = 0.0
+    private var readyMean = 0.0
+    private var readyQ90 = 0.0
+    private var pressWindow = 0
+    private var darkFrames = 0
+    private var recoverFrames = 0
+    private var cooling = false
+
+    init(slot: Int) { self.slot = slot }
+
+    mutating func reset() { self = SkillMachine(slot: slot) }
+
+    mutating func update(_ features: IconFeatures?, powerChanged: Bool, hudValid: Bool) -> DetectionEvent? {
+        guard hudValid, let features else {
+            pressWindow = 0
+            darkFrames = 0
+            return nil
+        }
+
+        if baselineFrames < 3 {
+            meanSum += features.mean
+            q90Sum += features.q90
+            baselineFrames += 1
+            if baselineFrames == 3 {
+                readyMean = meanSum / 3
+                readyQ90 = q90Sum / 3
+            }
+            return nil
+        }
+
+        if cooling {
+            recoverFrames = features.q90 >= readyQ90 * 0.86 ? recoverFrames + 1 : 0
+            if recoverFrames >= 6 {
+                cooling = false
+                recoverFrames = 0
+                pressWindow = 0
+                darkFrames = 0
+            }
+            return nil
+        }
+
+        if pressWindow > 0 { pressWindow -= 1 }
+        let pressed = features.mean > readyMean * 1.18 && features.q90 > readyQ90 * 0.80
+        if pressed {
+            pressWindow = 6
+            darkFrames = 0
+        }
+
+        let dark = features.q90 < readyQ90 * 0.82 || features.mean < readyMean * 0.80
+        if pressWindow > 0 && dark {
+            darkFrames += 1
+            if darkFrames >= 2 && powerChanged {
+                cooling = true
+                pressWindow = 0
+                darkFrames = 0
+                recoverFrames = 0
+                return DetectionEvent(kind: .skill, slot: slot)
+            }
+        } else if !dark {
+            darkFrames = 0
+        }
+
+        if pressWindow == 0 && !dark {
+            readyMean = readyMean * 0.98 + features.mean * 0.02
+            readyQ90 = readyQ90 * 0.98 + features.q90 * 0.02
+        }
+        return nil
+    }
+}
+
+func ultimateReading(edge: Double, white: Double) -> Double? {
+    edge <= 40 && white > 0.10 ? nil : edge
 }
 
 struct FrameResult {
     let events: [DetectionEvent]
     let power: Int?
+    let diagnostic: String
+    let fault: Bool
 }
 
 struct FrameDetector {
-    private var machines = [
-        DetectorMachine(kind: .skill),
-        DetectorMachine(kind: .link),
-        DetectorMachine(kind: .ultimate)
-    ]
+    private var skills = (0..<4).map { SkillMachine(slot: $0) }
+    private var ultimates = (0..<4).map {
+        DischargeMachine(kind: .ultimate, slot: $0, ready: 55, empty: 40, rearm: 55)
+    }
+    private var links = (0..<4).map {
+        DischargeMachine(kind: .link, slot: $0, ready: 0.75, empty: 0.25, rearm: 0.85)
+    }
+    private var powerHistory: [Double] = []
 
     mutating func reset() {
-        machines = [DetectorMachine(kind: .skill), DetectorMachine(kind: .link), DetectorMachine(kind: .ultimate)]
+        skills = (0..<4).map { SkillMachine(slot: $0) }
+        ultimates = (0..<4).map {
+            DischargeMachine(kind: .ultimate, slot: $0, ready: 55, empty: 40, rearm: 55)
+        }
+        links = (0..<4).map {
+            DischargeMachine(kind: .link, slot: $0, ready: 0.75, empty: 0.25, rearm: 0.85)
+        }
+        powerHistory.removeAll()
     }
 
     mutating func update(pixelBuffer: CVPixelBuffer) -> FrameResult {
-        guard let pixels = PixelReader(pixelBuffer) else { return FrameResult(events: [], power: nil) }
-        let features = [
-            Features(primary: pixels.score(Calibration.skillIcon, mode: .white), secondary: 0),
-            Features(primary: pixels.score(Calibration.linkPopup, mode: .luma), secondary: pixels.score(Calibration.linkBar, mode: .white)),
-            Features(primary: pixels.score(Calibration.ultimateGlow, mode: .bright), secondary: pixels.score(Calibration.ultimateHUD, mode: .white))
-        ]
-        var events: [DetectionEvent] = []
-        for index in machines.indices {
-            if let event = machines[index].update(features[index]) { events.append(event) }
+        let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        guard format == kCVPixelFormatType_32BGRA, let pixels = PixelReader(pixelBuffer) else {
+            return FrameResult(
+                events: [], power: nil,
+                diagnostic: "像素格式不支持：\(fourCC(format))，需要 BGRA", fault: true
+            )
         }
-        return FrameResult(events: events, power: pixels.power())
+        guard pixels.layoutAccepted else {
+            return FrameResult(
+                events: [], power: nil,
+                diagnostic: "布局未标定：\(pixels.width)×\(pixels.height)，请使用 2360×1640 同比例横屏",
+                fault: true
+            )
+        }
+
+        let icons = (0..<4).map { pixels.icon($0) }
+        let arcs = (0..<4).map { pixels.arc($0) }
+        let hudCount = icons.filter { $0.ring >= 0.35 }.count
+        let hudValid = hudCount >= 3
+        let partyValid = pixels.partyValid()
+        let powerFill = arcs.map(\.power).max() ?? 0
+
+        if hudValid {
+            powerHistory.append(powerFill)
+            if powerHistory.count > 12 { powerHistory.removeFirst() }
+        } else {
+            powerHistory.removeAll()
+        }
+        let powerChanged = powerHistory.count >= 4 &&
+            (powerHistory.max() ?? 0) - (powerHistory.min() ?? 0) >= 0.14
+        let power = hudValid ? max(0, min(3, Int((powerFill / 0.53 * 3).rounded()))) : nil
+
+        let linkFills = (0..<4).map { pixels.linkFill($0) }
+        var events: [DetectionEvent] = []
+        for slot in 0..<4 {
+            if let event = skills[slot].update(hudValid ? icons[slot] : nil, powerChanged: powerChanged, hudValid: hudValid) {
+                events.append(event)
+            }
+            let arc = arcs[slot]
+            let ultimateValue = ultimateReading(edge: arc.edge, white: arc.white)
+            if let event = ultimates[slot].update(value: hudValid ? ultimateValue : nil, hudValid: hudValid) {
+                events.append(event)
+            }
+            if let event = links[slot].update(value: partyValid ? linkFills[slot] : nil, hudValid: partyValid) {
+                events.append(event)
+            }
+        }
+
+        let iconValues = icons.map { String(Int($0.q90.rounded())) }.joined(separator: "/")
+        let ultimateValues = arcs.map { String(Int($0.edge.rounded())) }.joined(separator: "/")
+        let linkValues = linkFills.map { String(Int(($0 * 100).rounded())) }.joined(separator: "/")
+        let powerText = power.map { String($0) } ?? "—"
+        let diagnostic = "HUD \(hudCount)/4｜技力 \(powerText)\n战 \(iconValues)｜终 \(ultimateValues)｜连 \(linkValues)"
+        return FrameResult(events: events, power: power, diagnostic: diagnostic, fault: false)
     }
 }
 
+private func fourCC(_ format: OSType) -> String {
+    let bytes = (0..<4).map { UInt8((format >> UInt32(24 - $0 * 8)) & 0xff) }
+    return String(bytes: bytes, encoding: .ascii) ?? String(format)
+}
+
 private final class PixelReader {
+    let width: Int
+    let height: Int
     private let buffer: CVPixelBuffer
     private let base: UnsafeMutableRawPointer
-    private let width: Int
-    private let height: Int
     private let stride: Int
+    private let sx: Double
+    private let sy: Double
 
     init?(_ buffer: CVPixelBuffer) {
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
-        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else {
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
             return nil
@@ -132,58 +285,168 @@ private final class PixelReader {
         width = CVPixelBufferGetWidth(buffer)
         height = CVPixelBufferGetHeight(buffer)
         stride = CVPixelBufferGetBytesPerRow(buffer)
+        sx = Double(width) / referenceWidth
+        sy = Double(height) / referenceHeight
     }
 
     deinit { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
 
-    func score(_ region: Region, mode: ScoreMode) -> Double {
-        let values: (Double, Double, Double, Double)
-        switch region {
-        case let .rect(x1, y1, x2, y2): values = (x1, y1, x2, y2)
-        case let .circle(cx, cy, rx, ry): values = (cx - rx, cy - ry, cx + rx, cy + ry)
-        }
-        let x0 = max(0, Int(values.0 * Double(width)))
-        let y0 = max(0, Int(values.1 * Double(height)))
-        let x1 = min(width - 1, Int(values.2 * Double(width)))
-        let y1 = min(height - 1, Int(values.3 * Double(height)))
-        let step = max(2, min(width, height) / 180)
-        var hits = 0, total = 0
-        var lumaSum = 0.0
-
-        for y in Swift.stride(from: y0, through: y1, by: step) {
-            for x in Swift.stride(from: x0, through: x1, by: step) {
-                if case let .circle(cx, cy, rx, ry) = region {
-                    let dx = Double(x) / Double(width) - cx
-                    let dy = Double(y) / Double(height) - cy
-                    if dx * dx / (rx * rx) + dy * dy / (ry * ry) > 1 { continue }
-                }
-                let (r, g, b) = color(x: x, y: y)
-                let low = min(r, min(g, b)), high = max(r, max(g, b))
-                let luma = Double(r + g + b) / 3
-                lumaSum += luma
-                total += 1
-                if mode == .white && low > 170 && high - low < 85 { hits += 1 }
-                if mode == .bright && luma > 145 { hits += 1 }
-            }
-        }
-        guard total > 0 else { return 0 }
-        return mode == .luma ? lumaSum / Double(total) : Double(hits) / Double(total)
+    var layoutAccepted: Bool {
+        let expected = referenceWidth / referenceHeight
+        let actual = Double(width) / Double(height)
+        return width >= 1180 && height >= 820 && abs(actual - expected) / expected <= 0.06
     }
 
-    func power() -> Int {
-        Calibration.power.reduce(into: 0) { count, point in
-            let x = min(width - 2, max(1, Int(point.x * CGFloat(width))))
-            let y = min(height - 2, max(1, Int(point.y * CGFloat(height))))
-            var r = 0, g = 0, b = 0
-            for dy in -1...1 {
-                for dx in -1...1 {
-                    let rgb = color(x: x + dx, y: y + dy)
-                    r += rgb.0; g += rgb.1; b += rgb.2
+    func icon(_ slot: Int) -> IconFeatures {
+        let center = skillCenters[slot]
+        var histogram = [Int](repeating: 0, count: 256)
+        var sum = 0
+        var total = 0
+        let step = max(2, Int((4 * min(sx, sy)).rounded()))
+        var dy = -62
+        while dy <= 62 {
+            var dx = -62
+            while dx <= 62 {
+                if dx * dx + dy * dy <= 62 * 62 {
+                    let point = pixel(center.x + Double(dx), center.y + Double(dy))
+                    let value = luma(point.x, point.y)
+                    histogram[value] += 1
+                    sum += value
+                    total += 1
+                }
+                dx += step
+            }
+            dy += step
+        }
+        let target = max(1, Int((Double(total) * 0.9).rounded()))
+        var cumulative = 0
+        var q90 = 0
+        for value in 0..<256 {
+            cumulative += histogram[value]
+            if cumulative >= target { q90 = value; break }
+        }
+        return IconFeatures(
+            mean: total > 0 ? Double(sum) / Double(total) : 0,
+            q90: Double(q90),
+            ring: ringCoverage(center)
+        )
+    }
+
+    func arc(_ slot: Int) -> ArcFeatures {
+        let center = skillCenters[slot]
+        var edges: [Double] = []
+        var yellowBins = 0
+        var bins = 0
+        var whiteSamples = 0
+        var totalSamples = 0
+        for angle in Swift.stride(from: 112, through: 248, by: 3) {
+            let radians = Double(angle) * Double.pi / 180
+            let cosine = cos(radians), sine = sin(radians)
+            var strongest = 0.0
+            var yellow = false
+            for radius in Swift.stride(from: 72, through: 126, by: 4) {
+                let x = center.x + Double(radius) * cosine
+                let y = center.y + Double(radius) * sine
+                strongest = max(strongest, radialEdge(x: x, y: y, cosine: cosine, sine: sine))
+                let point = pixel(x, y)
+                let (r, g, b) = color(x: point.x, y: point.y)
+                let low = min(r, min(g, b)), high = max(r, max(g, b))
+                if low > 145 && high - low < 65 { whiteSamples += 1 }
+                totalSamples += 1
+                if r > 150 && g > 140 && r - b > 25 && g - b > 20 && abs(r - g) < 100 {
+                    yellow = true
                 }
             }
-            r /= 9; g /= 9; b /= 9
-            if g > 160 && r > 140 && b < g * 3 / 4 && g - b > 50 { count += 1 }
+            edges.append(strongest)
+            yellowBins += yellow ? 1 : 0
+            bins += 1
         }
+        edges.sort()
+        return ArcFeatures(
+            edge: edges.isEmpty ? 0 : edges[edges.count / 2],
+            power: bins > 0 ? Double(yellowBins) / Double(bins) : 0,
+            white: totalSamples > 0 ? Double(whiteSamples) / Double(totalSamples) : 0
+        )
+    }
+
+    func linkFill(_ slot: Int) -> Double {
+        let columns = linkColumns[slot]
+        let topLeft = pixel(columns.0, 652)
+        let bottomRight = pixel(columns.1, 659)
+        guard bottomRight.x > topLeft.x, bottomRight.y > topLeft.y else { return 0 }
+        let needed = max(1, Int((2 * sy).rounded()))
+        var filled = 0
+        var total = 0
+        for x in topLeft.x...bottomRight.x {
+            var hits = 0
+            for y in topLeft.y...bottomRight.y {
+                let (r, g, b) = color(x: x, y: y)
+                let low = min(r, min(g, b)), high = max(r, max(g, b))
+                if low > 145 && high - low < 65 { hits += 1 }
+            }
+            filled += hits >= needed ? 1 : 0
+            total += 1
+        }
+        return total > 0 ? Double(filled) / Double(total) : 0
+    }
+
+    func partyValid() -> Bool {
+        var visible = 0
+        for columns in linkColumns {
+            let topLeft = pixel(columns.0, 661)
+            let bottomRight = pixel(columns.1, 672)
+            guard bottomRight.x > topLeft.x, bottomRight.y > topLeft.y else { continue }
+            var cyan = 0
+            var total = 0
+            for x in Swift.stride(from: topLeft.x, through: bottomRight.x, by: 2) {
+                for y in Swift.stride(from: topLeft.y, through: bottomRight.y, by: 2) {
+                    let (r, g, b) = color(x: x, y: y)
+                    if g > 110 && b > 120 && r < 140 && g - r > 35 && b - r > 45 { cyan += 1 }
+                    total += 1
+                }
+            }
+            if total > 0 && Double(cyan) / Double(total) > 0.08 { visible += 1 }
+        }
+        return visible >= 2
+    }
+
+    private func ringCoverage(_ center: (x: Double, y: Double)) -> Double {
+        var hits = 0
+        var total = 0
+        for angle in Swift.stride(from: 0, to: 360, by: 3) {
+            let radians = Double(angle) * Double.pi / 180
+            let cosine = cos(radians), sine = sin(radians)
+            var strongest = 0.0
+            for radius in Swift.stride(from: 57, through: 76, by: 4) {
+                strongest = max(strongest, radialEdge(
+                    x: center.x + Double(radius) * cosine,
+                    y: center.y + Double(radius) * sine,
+                    cosine: cosine, sine: sine
+                ))
+            }
+            hits += strongest > 12 ? 1 : 0
+            total += 1
+        }
+        return total > 0 ? Double(hits) / Double(total) : 0
+    }
+
+    private func radialEdge(x: Double, y: Double, cosine: Double, sine: Double) -> Double {
+        let point = pixel(x, y)
+        let gx = Double(luma(point.x + 1, point.y) - luma(point.x - 1, point.y))
+        let gy = Double(luma(point.x, point.y + 1) - luma(point.x, point.y - 1))
+        return abs(gx * cosine + gy * sine)
+    }
+
+    private func pixel(_ x: Double, _ y: Double) -> (x: Int, y: Int) {
+        (
+            min(width - 2, max(1, Int((x * sx).rounded()))),
+            min(height - 2, max(1, Int((y * sy).rounded())))
+        )
+    }
+
+    private func luma(_ x: Int, _ y: Int) -> Int {
+        let (r, g, b) = color(x: x, y: y)
+        return (r + g + b) / 3
     }
 
     private func color(x: Int, y: Int) -> (Int, Int, Int) {
@@ -191,3 +454,4 @@ private final class PixelReader {
         return (Int(pointer[2]), Int(pointer[1]), Int(pointer[0]))
     }
 }
+
