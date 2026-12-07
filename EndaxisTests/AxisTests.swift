@@ -39,4 +39,37 @@ final class AxisTests: XCTestCase {
         let tampered = String(code.dropLast()) + (code.last == "a" ? "b" : "a")
         XCTAssertThrowsError(try ShareCodec.decode(tampered))
     }
+
+    func testUltimateFreezesWithoutHUDAndEmitsOnce() {
+        var machine = DischargeMachine(kind: .ultimate, slot: 2, ready: 55, empty: 40, rearm: 55)
+        for _ in 0..<3 { XCTAssertNil(machine.update(value: 90, hudValid: true)) }
+        for _ in 0..<3 { XCTAssertNil(machine.update(value: 0, hudValid: false)) }
+        XCTAssertNil(machine.update(value: 0, hudValid: true))
+        XCTAssertNil(machine.update(value: 0, hudValid: true))
+        XCTAssertEqual(
+            machine.update(value: 0, hudValid: true),
+            DetectionEvent(kind: .ultimate, slot: 2)
+        )
+        for _ in 0..<3 { XCTAssertNil(machine.update(value: 0, hudValid: true)) }
+        for _ in 0..<3 { XCTAssertNil(machine.update(value: 90, hudValid: true)) }
+    }
+
+    func testUltimateMenuWhiteoutDoesNotCountAsEmpty() {
+        XCTAssertNil(ultimateReading(edge: 17, white: 0.78))
+        XCTAssertEqual(ultimateReading(edge: 17, white: 0), 17)
+        XCTAssertEqual(ultimateReading(edge: 80, white: 0.78), 80)
+    }
+
+    func testLinkInitialEmptyDoesNotEmit() {
+        var machine = DischargeMachine(kind: .link, slot: 1, ready: 0.75, empty: 0.25, rearm: 0.85)
+        for _ in 0..<3 { XCTAssertNil(machine.update(value: 0, hudValid: true)) }
+        for _ in 0..<3 { XCTAssertNil(machine.update(value: 1, hudValid: true)) }
+        XCTAssertNil(machine.update(value: 0, hudValid: true))
+        XCTAssertNil(machine.update(value: 0, hudValid: true))
+        XCTAssertEqual(
+            machine.update(value: 0, hudValid: true),
+            DetectionEvent(kind: .link, slot: 1)
+        )
+    }
 }
+
