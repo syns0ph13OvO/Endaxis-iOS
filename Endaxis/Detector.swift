@@ -203,10 +203,17 @@ struct FrameDetector {
 
     mutating func update(pixelBuffer: CVPixelBuffer) -> FrameResult {
         let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        guard format == kCVPixelFormatType_32BGRA, let pixels = PixelReader(pixelBuffer) else {
+        guard format == kCVPixelFormatType_32BGRA ||
+              format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else {
             return FrameResult(
                 events: [], power: nil,
-                diagnostic: "像素格式不支持：\(fourCC(format))，需要 BGRA", fault: true
+                diagnostic: "像素格式不支持：\(fourCC(format))，需要 BGRA 或 420f", fault: true
+            )
+        }
+        guard let pixels = PixelReader(pixelBuffer) else {
+            return FrameResult(
+                events: [], power: nil,
+                diagnostic: "像素读取失败：\(fourCC(format))", fault: true
             )
         }
         guard pixels.layoutAccepted else {
@@ -264,27 +271,64 @@ private func fourCC(_ format: OSType) -> String {
     return String(bytes: bytes, encoding: .ascii) ?? String(format)
 }
 
+/// Integer BT.601 full-range conversion; used only at sampled HUD points.
+func fullRangeRGB(y: Int, cb: Int, cr: Int) -> (r: Int, g: Int, b: Int) {
+    let d = cb - 128, e = cr - 128
+    return (
+        min(255, max(0, y + ((359 * e) >> 8))),
+        min(255, max(0, y - ((88 * d + 183 * e) >> 8))),
+        min(255, max(0, y + ((454 * d) >> 8)))
+    )
+}
+
 private final class PixelReader {
+    private enum Storage {
+        case bgra(base: UnsafeMutableRawPointer, stride: Int)
+        case yuv420(
+            yBase: UnsafeMutableRawPointer, yStride: Int,
+            uvBase: UnsafeMutableRawPointer, uvStride: Int
+        )
+    }
+
     let width: Int
     let height: Int
     private let buffer: CVPixelBuffer
-    private let base: UnsafeMutableRawPointer
-    private let stride: Int
+    private let storage: Storage
     private let sx: Double
     private let sy: Double
 
     init?(_ buffer: CVPixelBuffer) {
-        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+        let format = CVPixelBufferGetPixelFormatType(buffer)
+        guard format == kCVPixelFormatType_32BGRA ||
+              format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
-        guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+
+        switch format {
+        case kCVPixelFormatType_32BGRA:
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+                CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+                return nil
+            }
+            storage = .bgra(base: base, stride: CVPixelBufferGetBytesPerRow(buffer))
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            guard CVPixelBufferGetPlaneCount(buffer) == 2,
+                  let yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+                  let uvBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) else {
+                CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+                return nil
+            }
+            storage = .yuv420(
+                yBase: yBase, yStride: CVPixelBufferGetBytesPerRowOfPlane(buffer, 0),
+                uvBase: uvBase, uvStride: CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+            )
+        default:
             CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
             return nil
         }
+
         self.buffer = buffer
-        self.base = base
         width = CVPixelBufferGetWidth(buffer)
         height = CVPixelBufferGetHeight(buffer)
-        stride = CVPixelBufferGetBytesPerRow(buffer)
         sx = Double(width) / referenceWidth
         sy = Double(height) / referenceHeight
     }
@@ -450,8 +494,16 @@ private final class PixelReader {
     }
 
     private func color(x: Int, y: Int) -> (Int, Int, Int) {
-        let pointer = base.advanced(by: y * stride + x * 4).assumingMemoryBound(to: UInt8.self)
-        return (Int(pointer[2]), Int(pointer[1]), Int(pointer[0]))
+        switch storage {
+        case let .bgra(base, stride):
+            let pointer = base.advanced(by: y * stride + x * 4).assumingMemoryBound(to: UInt8.self)
+            return (Int(pointer[2]), Int(pointer[1]), Int(pointer[0]))
+        case let .yuv420(yBase, yStride, uvBase, uvStride):
+            let yPointer = yBase.advanced(by: y * yStride + x).assumingMemoryBound(to: UInt8.self)
+            let uvPointer = uvBase.advanced(by: (y / 2) * uvStride + (x / 2) * 2)
+                .assumingMemoryBound(to: UInt8.self)
+            return fullRangeRGB(y: Int(yPointer[0]), cb: Int(uvPointer[0]), cr: Int(uvPointer[1]))
+        }
     }
 }
 
