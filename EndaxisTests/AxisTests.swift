@@ -1,3 +1,4 @@
+import CoreVideo
 import XCTest
 @testable import Endaxis
 
@@ -70,6 +71,40 @@ final class AxisTests: XCTestCase {
             machine.update(value: 0, hudValid: true),
             DetectionEvent(kind: .link, slot: 1)
         )
+    }
+
+    func test420FBufferAndNeutralColorAreSupported() throws {
+        let neutral = fullRangeRGB(y: 80, cb: 128, cr: 128)
+        XCTAssertEqual(neutral.r, 80)
+        XCTAssertEqual(neutral.g, 80)
+        XCTAssertEqual(neutral.b, 80)
+
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(
+            CVPixelBufferCreate(
+                kCFAllocatorDefault, 2360, 1640,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, nil, &buffer
+            ),
+            kCVReturnSuccess
+        )
+        let pixels = try XCTUnwrap(buffer)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(pixels, []), kCVReturnSuccess)
+        for plane in 0..<2 {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(pixels, plane) else {
+                CVPixelBufferUnlockBaseAddress(pixels, [])
+                return XCTFail("420f 缺少像素平面")
+            }
+            memset(
+                base, 128,
+                CVPixelBufferGetBytesPerRowOfPlane(pixels, plane) * CVPixelBufferGetHeightOfPlane(pixels, plane)
+            )
+        }
+        XCTAssertEqual(CVPixelBufferUnlockBaseAddress(pixels, []), kCVReturnSuccess)
+
+        var detector = FrameDetector()
+        let result = detector.update(pixelBuffer: pixels)
+        XCTAssertFalse(result.fault)
+        XCTAssertTrue(result.events.isEmpty)
     }
 }
 
